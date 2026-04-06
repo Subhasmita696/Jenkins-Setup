@@ -1,0 +1,236 @@
+// Java/Maven Pipeline Example
+// Complete CI/CD pipeline for Java application with Maven
+
+pipeline {
+    agent {
+        label 'jenkins-agent'
+    }
+
+    options {
+        timeout(time: 1, unit: 'HOURS')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20', daysToKeepStr: '30'))
+    }
+
+    parameters {
+        choice(
+            name: 'DEPLOY_ENV',
+            choices: ['dev', 'staging', 'production'],
+            description: 'Deployment environment'
+        )
+        booleanParam(
+            name: 'SKIP_TESTS',
+            defaultValue: false,
+            description: 'Skip running tests'
+        )
+    }
+
+    environment {
+        // AWS Configuration
+        AWS_ACCOUNT_ID = credentials('aws-account-id')
+        AWS_REGION = 'us-east-1'
+        ECR_REGISTRY = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        
+        // Application Configuration
+        APP_NAME = 'my-java-app'
+        DOCKER_IMAGE = "${ECR_REGISTRY}/${APP_NAME}"
+        SONAR_HOST = 'http://sonarqube:9000'
+        
+        // Git Configuration
+        GIT_COMMIT_MSG = sh(script: 'git log -1 --format=%B', returnStdout: true).trim()
+        GIT_COMMIT_ID = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                echo "Checking out code..."
+                checkout scm
+                script {
+                    env.BUILD_VERSION = sh(
+                        script: 'mvn help:evaluate -Dexpression=project.version -q -DforceStdout',
+                        returnStdout: true
+                    ).trim()
+                }
+                echo "Build Version: ${BUILD_VERSION}"
+            }
+        }
+
+        stage('Build') {
+            steps {
+                echo "Building application..."
+                sh '''
+                    mvn clean package \
+                        -DskipTests=${SKIP_TESTS} \
+                        -Drevision=${BUILD_VERSION} \
+                        -Dchangelist=-${BUILD_NUMBER}
+                '''
+            }
+            post {
+                always {
+                    junit '**/target/surefire-reports/*.xml'
+                    archiveArtifacts artifacts: '**/target/*.jar,**/target/*.war', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Code Quality') {
+            when {
+                expression { !params.SKIP_TESTS }
+            }
+            steps {
+                echo "Running code quality analysis..."
+                sh '''
+                    mvn sonar:sonar \
+                        -Dsonar.host.url=${SONAR_HOST} \
+                        -Dsonar.projectKey=${APP_NAME} \
+                        -Dsonar.projectName=${APP_NAME}
+                '''
+            }
+        }
+
+        stage('Security Scan') {
+            steps {
+                echo "Running security scan..."
+                sh '''
+                    mvn dependency-check:check \
+                        -Ddependency-check.skip=false || true
+                '''
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: '**/dependency-check-report.html', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                echo "Building Docker image..."
+                script {
+                    docker.build("${DOCKER_IMAGE}:${BUILD_VERSION}")
+                    docker.build("${DOCKER_IMAGE}:latest")
+                }
+            }
+        }
+
+        stage('Push to ECR') {
+            steps {
+                echo "Pushing image to ECR..."
+                script {
+                    sh '''
+                        aws ecr get-login-password --region ${AWS_REGION} | \
+                            docker login --username AWS --password-stdin ${ECR_REGISTRY}
+                    '''
+                    docker.image("${DOCKER_IMAGE}:${BUILD_VERSION}").push()
+                    docker.image("${DOCKER_IMAGE}:latest").push()
+                }
+            }
+        }
+
+        stage('Deploy to Dev') {
+            when {
+                branch 'develop'
+            }
+            steps {
+                echo "Deploying to DEV environment..."
+                sh '''
+                    aws ecs update-service \
+                        --cluster ${APP_NAME}-dev \
+                        --service ${APP_NAME}-service \
+                        --force-new-deployment \
+                        --region ${AWS_REGION}
+                '''
+            }
+        }
+
+        stage('Approval for Production') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    def userInput = input(
+                        id: 'Approval',
+                        message: 'Deploy to Production?',
+                        parameters: [
+                            string(name: 'DEPLOY', defaultValue: 'no', description: 'Type YES to confirm'),
+                        ]
+                    )
+                    if (userInput != 'YES') {
+                        error "Production deployment rejected"
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to Production') {
+            when {
+                branch 'main'
+            }
+            steps {
+                echo "Deploying to PRODUCTION environment..."
+                sh '''
+                    aws ecs update-service \
+                        --cluster ${APP_NAME}-prod \
+                        --service ${APP_NAME}-service \
+                        --force-new-deployment \
+                        --region ${AWS_REGION}
+                '''
+            }
+        }
+
+        stage('Smoke Tests') {
+            when {
+                branch 'main'
+            }
+            steps {
+                echo "Running smoke tests..."
+                sh '''
+                    # Wait for deployment
+                    sleep 30
+                    
+                    # Run basic health checks
+                    curl -f https://api.example.com/health || exit 1
+                '''
+            }
+        }
+    }
+
+    post {
+        always {
+            echo "Cleaning up Docker images..."
+            sh 'docker image prune -f || true'
+            
+            // Clean workspace
+            cleanWs()
+        }
+
+        success {
+            echo "Pipeline completed successfully!"
+            slackSend(
+                channel: '#devops',
+                color: 'good',
+                message: "✅ Build SUCCESS: ${APP_NAME} - Build #${BUILD_NUMBER}\nVersion: ${BUILD_VERSION}\nCommit: ${GIT_COMMIT_ID}"
+            )
+        }
+
+        unstable {
+            echo "Pipeline completed with warnings"
+            slackSend(
+                channel: '#devops',
+                color: 'warning',
+                message: "⚠️ Build UNSTABLE: ${APP_NAME} - Build #${BUILD_NUMBER}"
+            )
+        }
+
+        failure {
+            echo "Pipeline failed!"
+            slackSend(
+                channel: '#devops',
+                color: 'danger',
+                message: "❌ Build FAILED: ${APP_NAME} - Build #${BUILD_NUMBER}\n${GIT_COMMIT_MSG}"
+            )
+        }
+    }
+}

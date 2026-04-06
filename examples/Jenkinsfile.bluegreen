@@ -1,0 +1,315 @@
+// Multi-Stage Blue/Green Deployment Pipeline
+// Implements blue/green deployment strategy for zero-downtime updates
+
+pipeline {
+    agent {
+        label 'jenkins-agent'
+    }
+
+    options {
+        timeout(time: 2, unit: 'HOURS')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    parameters {
+        string(
+            name: 'VERSION',
+            defaultValue: 'latest',
+            description: 'Application version to deploy'
+        )
+    }
+
+    environment {
+        AWS_REGION = 'us-east-1'
+        APP_NAME = 'my-app'
+        AWS_ACCOUNT_ID = credentials('aws-account-id')
+        ECR_REGISTRY = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        DOCKER_REPO = "${ECR_REGISTRY}/${APP_NAME}"
+    }
+
+    stages {
+        stage('Pre-Deployment') {
+            steps {
+                script {
+                    echo "Preparing deployment..."
+                    sh '''
+                        # Get current active environment
+                        ACTIVE=$(aws elbv2 describe-target-groups \
+                            --query "TargetGroups[?LoadBalancerArns[0] != null].TargetGroupName" \
+                            --output text \
+                            --region ${AWS_REGION} | grep -o "blue\|green")
+                        
+                        if [ "$ACTIVE" = "blue" ]; then
+                            export INACTIVE="green"
+                        else
+                            export INACTIVE="blue"
+                        fi
+                        
+                        echo "Active: $ACTIVE"
+                        echo "Inactive: $INACTIVE"
+                        echo $INACTIVE > /tmp/target-env.txt
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to Inactive Environment') {
+            steps {
+                script {
+                    def targetEnv = readFile('/tmp/target-env.txt').trim()
+                    echo "Deploying to ${targetEnv} environment..."
+                    
+                    sh '''
+                        TARGET_ENV=$(cat /tmp/target-env.txt)
+                        CLUSTER="${APP_NAME}-${TARGET_ENV}"
+                        SERVICE="${APP_NAME}-service"
+                        
+                        # Update ECS service with new image
+                        aws ecs update-service \
+                            --cluster ${CLUSTER} \
+                            --service ${SERVICE} \
+                            --force-new-deployment \
+                            --region ${AWS_REGION}
+                        
+                        echo "Waiting for deployment..."
+                        aws ecs wait services-stable \
+                            --cluster ${CLUSTER} \
+                            --services ${SERVICE} \
+                            --region ${AWS_REGION}
+                    '''
+                }
+            }
+        }
+
+        stage('Health Checks') {
+            steps {
+                script {
+                    def targetEnv = readFile('/tmp/target-env.txt').trim()
+                    echo "Running health checks on ${targetEnv}..."
+                    
+                    sh '''
+                        TARGET_ENV=$(cat /tmp/target-env.txt)
+                        
+                        # Get target group for inactive environment
+                        TARGET_GROUP=$(aws elbv2 describe-target-groups \
+                            --query "TargetGroups[?contains(TargetGroupName, '${TARGET_ENV}')].TargetGroupArn" \
+                            --output text \
+                            --region ${AWS_REGION})
+                        
+                        # Check target health
+                        for i in {1..60}; do
+                            HEALTHY=$(aws elbv2 describe-target-health \
+                                --target-group-arn ${TARGET_GROUP} \
+                                --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" \
+                                --output text \
+                                --region ${AWS_REGION})
+                            
+                            if [ $HEALTHY -gt 0 ]; then
+                                echo "✅ Health check passed - $HEALTHY targets healthy"
+                                break
+                            fi
+                            
+                            echo "Attempt $i/60 - Waiting for targets to become healthy..."
+                            sleep 10
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Smoke Tests') {
+            steps {
+                script {
+                    def targetEnv = readFile('/tmp/target-env.txt').trim()
+                    echo "Running smoke tests on ${targetEnv}..."
+                    
+                    sh '''
+                        TARGET_ENV=$(cat /tmp/target-env.txt)
+                        
+                        # Get endpoint for testing
+                        ENDPOINT=$(aws elbv2 describe-load-balancers \
+                            --query "LoadBalancers[?contains(LoadBalancerName, '${TARGET_ENV}')].DNSName" \
+                            --output text \
+                            --region ${AWS_REGION})
+                        
+                        echo "Testing endpoint: http://$ENDPOINT"
+                        
+                        # Run basic smoke tests
+                        curl -f http://$ENDPOINT/health || exit 1
+                        curl -f http://$ENDPOINT/api/status || exit 1
+                    '''
+                }
+            }
+        }
+
+        stage('Performance Tests') {
+            steps {
+                script {
+                    def targetEnv = readFile('/tmp/target-env.txt').trim()
+                    echo "Running performance tests..."
+                    
+                    sh '''
+                        TARGET_ENV=$(cat /tmp/target-env.txt)
+                        ENDPOINT=$(aws elbv2 describe-load-balancers \
+                            --query "LoadBalancers[?contains(LoadBalancerName, '${TARGET_ENV}')].DNSName" \
+                            --output text \
+                            --region ${AWS_REGION})
+                        
+                        # Simple load test (requires Apache Bench)
+                        ab -n 100 -c 10 http://$ENDPOINT/api/status || true
+                    '''
+                }
+            }
+        }
+
+        stage('Approval for Switch') {
+            steps {
+                script {
+                    input(
+                        id: 'BlueGreenSwitch',
+                        message: 'Ready to switch traffic to new version?',
+                        ok: 'Switch Traffic'
+                    )
+                }
+            }
+        }
+
+        stage('Switch Traffic') {
+            steps {
+                script {
+                    def targetEnv = readFile('/tmp/target-env.txt').trim()
+                    echo "Switching traffic to ${targetEnv}..."
+                    
+                    sh '''
+                        TARGET_ENV=$(cat /tmp/target-env.txt)
+                        
+                        # Get ALB and target groups
+                        ALB_ARN=$(aws elbv2 describe-load-balancers \
+                            --query "LoadBalancers[?contains(LoadBalancerName, '${APP_NAME}')].LoadBalancerArn" \
+                            --output text \
+                            --region ${AWS_REGION})
+                        
+                        TARGET_GROUP=$(aws elbv2 describe-target-groups \
+                            --query "TargetGroups[?contains(TargetGroupName, '${TARGET_ENV}')].TargetGroupArn" \
+                            --output text \
+                            --region ${AWS_REGION})
+                        
+                        # Modify listener to point to new target group
+                        aws elbv2 modify-listener \
+                            --load-balancer-arn ${ALB_ARN} \
+                            --listener-arn $(aws elbv2 describe-listeners \
+                                --load-balancer-arn ${ALB_ARN} \
+                                --query "Listeners[0].ListenerArn" \
+                                --output text) \
+                            --default-actions Type=forward,TargetGroupArn=${TARGET_GROUP} \
+                            --region ${AWS_REGION}
+                        
+                        echo "✅ Traffic switched to ${TARGET_ENV}"
+                    '''
+                }
+            }
+        }
+
+        stage('Post-Switch Validation') {
+            steps {
+                script {
+                    echo "Validating traffic switch..."
+                    sh '''
+                        APP_ENDPOINT=$(aws elbv2 describe-load-balancers \
+                            --query "LoadBalancers[?contains(LoadBalancerName, '${APP_NAME}')].DNSName" \
+                            --output text \
+                            --region ${AWS_REGION})
+                        
+                        # Run validation tests
+                        for i in {1..10}; do
+                            curl -f http://$APP_ENDPOINT/health || exit 1
+                            sleep 5
+                        done
+                        
+                        echo "✅ All validation tests passed"
+                    '''
+                }
+            }
+        }
+
+        stage('Cleanup Old Environment') {
+            when {
+                expression { currentBuild.result == null || currentBuild.result == 'SUCCESS' }
+            }
+            steps {
+                script {
+                    def targetEnv = readFile('/tmp/target-env.txt').trim()
+                    def oldEnv = targetEnv == 'blue' ? 'green' : 'blue'
+                    
+                    echo "Cleaning up old ${oldEnv} environment..."
+                    sh '''
+                        OLD_ENV=$([ "$(cat /tmp/target-env.txt)" = "blue" ] && echo "green" || echo "blue")
+                        CLUSTER="${APP_NAME}-${OLD_ENV}"
+                        SERVICE="${APP_NAME}-service"
+                        
+                        # Remove old instances
+                        aws ecs update-service \
+                            --cluster ${CLUSTER} \
+                            --service ${SERVICE} \
+                            --desired-count 0 \
+                            --region ${AWS_REGION}
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        failure {
+            script {
+                echo "Deployment failed - Rolling back..."
+                sh '''
+                    TARGET_ENV=$(cat /tmp/target-env.txt)
+                    OLD_ENV=$([ "$TARGET_ENV" = "blue" ] && echo "green" || echo "blue")
+                    
+                    # Switch back to old environment
+                    ALB_ARN=$(aws elbv2 describe-load-balancers \
+                        --query "LoadBalancers[?contains(LoadBalancerName, '${APP_NAME}')].LoadBalancerArn" \
+                        --output text \
+                        --region ${AWS_REGION})
+                    
+                    TARGET_GROUP=$(aws elbv2 describe-target-groups \
+                        --query "TargetGroups[?contains(TargetGroupName, '${OLD_ENV}')].TargetGroupArn" \
+                        --output text \
+                        --region ${AWS_REGION})
+                    
+                    aws elbv2 modify-listener \
+                        --load-balancer-arn ${ALB_ARN} \
+                        --listener-arn $(aws elbv2 describe-listeners \
+                            --load-balancer-arn ${ALB_ARN} \
+                            --query "Listeners[0].ListenerArn" \
+                            --output text) \
+                        --default-actions Type=forward,TargetGroupArn=${TARGET_GROUP} \
+                        --region ${AWS_REGION}
+                    
+                    echo "⚠️  Rolled back to ${OLD_ENV} environment"
+                '''
+                
+                slackSend(
+                    channel: '#devops',
+                    color: 'danger',
+                    message: "❌ Blue/Green deployment FAILED and ROLLED BACK"
+                )
+            }
+        }
+
+        success {
+            echo "Blue/Green deployment completed successfully!"
+            slackSend(
+                channel: '#devops',
+                color: 'good',
+                message: "✅ Blue/Green deployment SUCCESS\nApp: ${APP_NAME}"
+            )
+        }
+
+        always {
+            cleanWs()
+        }
+    }
+}

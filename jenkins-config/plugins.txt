@@ -1,0 +1,81 @@
+# Required Jenkins Plugins List
+# Format: plugin-name:version
+
+# Core Pipeline
+pipeline-stage-view:2.31
+workflow-api:1282.v578c4f2246ce
+workflow-job:1406.v99c1396f0322
+workflow-cps:3865.v81e7f0404da_
+workflow-cps-global-lib:694.v324e5f4b_923a
+workflow-basic-steps:1020.vb_8b_d0ef7e0b_7
+workflow-durable-task-step:1316.vf899b_a_20ba_6a_
+workflow-support:865.v57e7ba_9ffb_f7
+workflow-multibranch:828.v358a_3bef3eea_
+
+# Declarative Pipeline
+pipeline-model-api:2.2151.vb_c330dde4e9d
+pipeline-model-definition:2.2151.vb_c330dde4e9d
+pipeline-model-extensions:2.2151.vb_c330dde4e9d
+
+# SCM Integration
+git:5.2.1
+github:1.37.4
+github-branch-source:1737.v89c6de387157
+gitlab-plugin:1919.v0c8975fce89b
+bitbucket-branch-source:793.v891070541fa_5
+
+# Cloud Integration
+aws-codecommit-trigger:3.14
+aws-codecodebuild-integration:1.50
+aws-cloudformation:1.6
+aws-ec2:1.65.1
+
+# Container Integration
+docker-pipeline:563.vd602cc5493b_8
+kubernetes:1.30.6
+
+# Build Tools
+maven-plugin:3.23
+gradle:1.41
+nodejs:1.5.1
+
+# Notifiers & Integrations
+slack-plugin:735.vc4b_da_458f30e
+email-ext:2.101
+mailer:408.v7e52cda_5a_131
+
+# Testing & Quality
+junit:1237.va_8e3de642e59
+cobertura:1.16
+jacoco:3.3
+robot:2.1.0
+performance:3.20
+
+# Utility Plugins
+timestamper:1.17
+ansicolor:1.0.3
+log-parser:2.1
+greenballs:1.15.1
+disk-usage:0.28
+simple-parameterized-builds-plugin:2.1
+parameterized-trigger:3.1.0
+
+# Authorization
+role-strategy:636.v75eea_34d0f_87
+matrix-auth:3.1.7
+
+# Configuration
+configuration-as-code:1809.v9b_c30b_1e4792
+configuration-as-code-support:1809.v9b_c30b_1e4792
+
+# Credentials
+credentials-binding:629.vb_172b_8dabb_763
+aws-secrets-manager-secret-credentials-provider:1.7.0
+
+# Build Name & Description
+build-name-updater:1.8
+description-setter:1.10
+
+# Performance Monitoring
+metrics:4.2.18
+monitoring:1.91.0

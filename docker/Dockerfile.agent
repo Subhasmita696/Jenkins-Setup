@@ -1,0 +1,41 @@
+# Jenkins Agent Docker Image
+
+FROM jenkins/ssh-agent:latest-jdk11
+
+USER root
+
+# Install additional tools for agents
+RUN apt-get update && apt-get install -y \
+    docker.io \
+    python3 \
+    python3-pip \
+    git \
+    maven \
+    gradle \
+    nodejs \
+    npm \
+    curl \
+    wget \
+    jq \
+    zip \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install AWS CLI and tools
+RUN pip3 install awscli boto3 ansible --no-cache-dir
+
+# Install Terraform
+RUN wget https://releases.hashicorp.com/terraform/1.6.0/terraform_1.6.0_linux_amd64.zip && \
+    unzip terraform_1.6.0_linux_amd64.zip && \
+    mv terraform /usr/local/bin/ && \
+    rm terraform_1.6.0_linux_amd64.zip
+
+# Install kubectl
+RUN curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" && \
+    install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl && \
+    rm kubectl
+
+# Add docker group to jenkins user
+RUN usermod -a -G docker jenkins
+
+USER jenkins

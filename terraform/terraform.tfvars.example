@@ -1,0 +1,50 @@
+# Copy this file to terraform.tfvars and update with your values
+
+aws_region                   = "us-east-1"
+environment                  = "production"
+project_name                 = "jenkins-org"
+vpc_cidr                     = "10.0.0.0/16"
+
+# Instance sizes
+jenkins_master_instance_type = "t3.large"
+jenkins_agent_instance_type  = "t3.medium"
+jenkins_home_volume_size     = 30
+
+# Auto-scaling configuration
+min_agent_count              = 1
+max_agent_count              = 10
+desired_agent_count          = 2
+enable_spot_instances        = true
+
+# Jenkins configuration
+jenkins_admin_email          = "jenkins-admin@example.com"
+organization_name            = "ACME Corporation"
+jenkins_version              = "2.462"
+
+# Backup configuration
+backup_retention_days        = 30
+backup_schedule              = "0 2 * * *"  # 2 AM UTC daily
+
+# Security & HTTPS
+enable_https                 = true
+# Get certificate_arn from AWS Certificate Manager (create a certificate first)
+certificate_arn              = "arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789012"
+
+# Notifications
+sns_topic_email              = "ops-team@example.com"
+
+# Features
+enable_monitoring            = true
+enable_alb                   = true
+
+# Docker registry (optional - for Jenkins agents)
+docker_image_registry        = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
+
+# Tags
+tags = {
+  Environment = "production"
+  ManagedBy   = "Terraform"
+  Project     = "Jenkins"
+  Owner       = "DevOps Team"
+  CostCenter  = "Engineering"
+}

@@ -1,0 +1,243 @@
+// Terraform Infrastructure Deployment Pipeline
+// Manages infrastructure deployment with Terraform and AWS
+
+pipeline {
+    agent {
+        label 'jenkins-agent'
+    }
+
+    options {
+        timeout(time: 2, unit: 'HOURS')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    parameters {
+        choice(
+            name: 'ACTION',
+            choices: ['plan', 'apply', 'destroy'],
+            description: 'Terraform action'
+        )
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['dev', 'staging', 'production'],
+            description: 'Target environment'
+        )
+        booleanParam(
+            name: 'AUTO_APPROVE',
+            defaultValue: false,
+            description: 'Auto approve without manual intervention'
+        )
+    }
+
+    environment {
+        AWS_REGION = 'us-east-1'
+        TERRAFORM_VERSION = '1.6.0'
+        TF_VAR_environment = "${ENVIRONMENT}"
+        TF_IN_AUTOMATION = 'true'
+        TF_INPUT = 'false'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                echo "Checking out Terraform configuration for ${ENVIRONMENT}"
+            }
+        }
+
+        stage('Validate') {
+            steps {
+                script {
+                    echo "Validating Terraform configuration..."
+                    sh '''
+                        cd terraform
+                        
+                        # Terraform format check
+                        terraform fmt -check -recursive .
+                        
+                        # Terraform validation
+                        terraform init -backend=false
+                        terraform validate
+                    '''
+                }
+            }
+        }
+
+        stage('Plan') {
+            steps {
+                script {
+                    echo "Planning Terraform changes for ${ENVIRONMENT}..."
+                    sh '''
+                        cd terraform
+                        
+                        # Initialize Terraform
+                        terraform init \
+                            -upgrade \
+                            -lock-timeout=10m
+                        
+                        # Create plan
+                        terraform plan \
+                            -var-file="${ENVIRONMENT}.tfvars" \
+                            -out=tfplan
+                        
+                        # Generate readable plan
+                        terraform show -no-color tfplan > tfplan.txt
+                    '''
+                    
+                    // Archive plan for review
+                    archiveArtifacts artifacts: 'terraform/tfplan.txt', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Security Scanning') {
+            steps {
+                script {
+                    echo "Running security and compliance checks..."
+                    sh '''
+                        cd terraform
+                        
+                        # TFLint for Terraform linting
+                        if command -v tflint &> /dev/null; then
+                            tflint --init
+                            tflint --format json > tflint-report.json || true
+                        fi
+                        
+                        # Checkov for security policies
+                        if command -v checkov &> /dev/null; then
+                            checkov -d . --framework terraform \
+                                --output json > checkov-report.json || true
+                        fi
+                    '''
+                    
+                    archiveArtifacts artifacts: 'terraform/*-report.json', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Review Plan') {
+            when {
+                expression { params.ACTION == 'apply' || params.ACTION == 'destroy' }
+            }
+            steps {
+                script {
+                    echo "========== TERRAFORM PLAN =========="
+                    sh 'cat terraform/tfplan.txt || echo "Plan not available"'
+                    echo "===================================="
+                    
+                    if (!params.AUTO_APPROVE) {
+                        input(
+                            id: 'TerraformApproval',
+                            message: "Review the plan above. Do you want to proceed with ${params.ACTION}?",
+                            ok: 'Proceed'
+                        )
+                    }
+                }
+            }
+        }
+
+        stage('Apply Changes') {
+            when {
+                expression { params.ACTION == 'apply' }
+            }
+            steps {
+                script {
+                    echo "Applying Terraform configuration..."
+                    sh '''
+                        cd terraform
+                        
+                        terraform apply \
+                            -lock-timeout=10m \
+                            -no-color \
+                            tfplan
+                        
+                        # Export outputs
+                        terraform output -json > outputs.json
+                    '''
+                    
+                    archiveArtifacts artifacts: 'terraform/outputs.json', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Destroy Infrastructure') {
+            when {
+                expression { params.ACTION == 'destroy' }
+            }
+            steps {
+                script {
+                    if (!params.AUTO_APPROVE) {
+                        input(id: 'DestroyConfirm', message: 'This will DESTROY all infrastructure. Are you sure?')
+                    }
+                    
+                    echo "Destroying infrastructure..."
+                    sh '''
+                        cd terraform
+                        
+                        terraform destroy \
+                            -var-file="${ENVIRONMENT}.tfvars" \
+                            -lock-timeout=10m \
+                            -auto-approve \
+                            -no-color
+                    '''
+                }
+            }
+        }
+
+        stage('Post-Deployment Checks') {
+            when {
+                expression { params.ACTION == 'apply' }
+            }
+            steps {
+                script {
+                    echo "Running post-deployment verification..."
+                    sh '''
+                        cd terraform
+                        
+                        # Verify resources are accessible
+                        OUTPUTS=$(terraform output -json)
+                        echo "Infrastructure outputs:"
+                        echo "$OUTPUTS" | jq .
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                // Clean up sensitive files
+                sh '''
+                    cd terraform
+                    rm -f tfplan tfplan.txt
+                    rm -f *.tfvars.json
+                '''
+            }
+            cleanWs()
+        }
+
+        success {
+            echo "Terraform ${ACTION} completed successfully!"
+            slackSend(
+                channel: '#infrastructure',
+                color: 'good',
+                message: "✅ Terraform ${ACTION} SUCCESS\n" +
+                    "Environment: ${ENVIRONMENT}\n" +
+                    "Build: #${BUILD_NUMBER}"
+            )
+        }
+
+        failure {
+            echo "Terraform ${ACTION} failed!"
+            slackSend(
+                channel: '#infrastructure',
+                color: 'danger',
+                message: "❌ Terraform ${ACTION} FAILED\n" +
+                    "Environment: ${ENVIRONMENT}\n" +
+                    "Build: #${BUILD_NUMBER}"
+            )
+        }
+    }
+}

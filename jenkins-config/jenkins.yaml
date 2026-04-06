@@ -1,0 +1,153 @@
+unclassified:
+  location:
+    url: "${JENKINS_URL}"
+  
+  awsConfig:
+    useInstanceProfile: true
+    region: "${AWS_REGION}"
+  
+  slackNotifier:
+    botUser: false
+    room: "#devops"
+    sendAsFile: false
+    teamDomain: "${SLACK_TEAM_DOMAIN}"
+    tokenCredentialId: "slack-token"
+    webhookUrl: "${SLACK_WEBHOOK_URL}"
+
+  email-ext:
+    adminRequiredForTemplateTesting: false
+    allowUnregisteredUsers: false
+    charset: "UTF-8"
+    debugMode: false
+    defaultBody: |
+      Build Status: $BUILD_STATUS
+      Build Duration: $BUILD_DURATION
+      
+      ${BUILD_LOG, maxLines=30}
+      
+      Jenkins: ${JENKINS_URL}
+    defaultContentType: "text/html"
+    defaultRecipients: "${JENKINS_ADMIN_EMAIL}"
+    defaultReplyTo: "${JENKINS_ADMIN_EMAIL}"
+    defaultSubject: "[Jenkins] Build $BUILD_STATUS: $PROJECT_NAME - Build #$BUILD_NUMBER"
+    maxAttachmentSize: -1
+    matrixTriggerMode: ONLY_CONFIGURATIONS
+    precedenceBulk: true
+    presendScript: ""
+    scriptAllowlist: []
+    smtpAuthPassword: "${SMTP_PASSWORD}"
+    smtpAuthUsername: "${SMTP_USERNAME}"
+    smtpHost: "${SMTP_HOST}"
+    smtpPort: "${SMTP_PORT}"
+    smtpUseSSL: false
+    smtpUseTLS: true
+    tokenCredentialId: ""
+    watchingEnabled: false
+
+  timestamper:
+    allPipelines: true
+    elapsedTimeFormat: "'Elapsed time:' HH:mm:ss.S"
+    systemTimeFormat: "HH:mm:ss"
+
+jenkins:
+  agentProtocols:
+    - "JNLP4-connect"
+    - "Ping"
+  authorizationStrategy:
+    roleBased:
+      forceUserPermissionSynchronization: false
+      roles:
+        global:
+          - name: "admin"
+            permissions:
+              - "hudson.model.Hudson.Administer"
+          - name: "developer"
+            permissions:
+              - "hudson.model.Hudson.Read"
+              - "hudson.model.Item.Build"
+              - "hudson.model.Item.Cancel"
+              - "hudson.model.Item.Read"
+          - name: "viewer"
+            permissions:
+              - "hudson.model.Hudson.Read"
+              - "hudson.model.Item.Read"
+
+  crumbIssuer:
+    standard:
+      excludeClientIPFromCrumb: true
+
+  remotingSecurity:
+    enabled: true
+
+  securityRealm:
+    saml:
+      binding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
+      displayNameAttributeName: "name"
+      groupsAttributeName: "groups"
+      idpMetadataConfiguration:
+        url: "${SAML_IDP_METADATA_URL}"
+      principalNameAttributeName: "name"
+      ssoProfileBinding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect"
+
+  slaveAgentPort: 50000
+
+  views:
+    - all:
+        name: "all"
+    - buildMonitor:
+        includeRegex: ".*"
+        name: "Build Monitor"
+        title: "Build Monitor View"
+
+security:
+  apiToken:
+    creationOfLegacyTokenEnabled: false
+    tokenGenerationOnCreation: false
+    tokenGenerationOnCreation: true
+
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          - aws:
+              id: "aws-credentials"
+              description: "AWS IAM Credentials"
+              scope: GLOBAL
+              accessKey: "${AWS_ACCESS_KEY}"
+              secretKey: "${AWS_SECRET_KEY}"
+          
+          - ssh:
+              id: "github-ssh-key"
+              description: "GitHub SSH Key"
+              scope: GLOBAL
+              username: "git"
+              privateKeySource:
+                directEntry:
+                  privateKey: "${GITHUB_SSH_KEY}"
+          
+          - basicSSHUserPrivateKey:
+              id: "jenkins-agent-ssh"
+              description: "SSH key for Jenkins agents"
+              scope: GLOBAL
+              username: "jenkins"
+              privateKeySource:
+                directEntry:
+                  privateKey: "${AGENT_SSH_KEY}"
+          
+          - string:
+              id: "slack-token"
+              description: "Slack API Token"
+              scope: GLOBAL
+              secret: "${SLACK_API_TOKEN}"
+          
+          - string:
+              id: "github-token"
+              description: "GitHub Personal Access Token"
+              scope: GLOBAL
+              secret: "${GITHUB_TOKEN}"
+          
+          - string:
+              id: "docker-registry-token"
+              description: "Docker Registry Token"
+              scope: GLOBAL
+              secret: "${DOCKER_REGISTRY_TOKEN}"

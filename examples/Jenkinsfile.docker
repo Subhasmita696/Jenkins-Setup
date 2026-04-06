@@ -1,0 +1,212 @@
+// Docker Build and Deployment Pipeline
+// Builds Docker image, pushes to registry, and deploys to ECS/EKS
+
+pipeline {
+    agent {
+        label 'jenkins-agent'
+    }
+
+    options {
+        timeout(time: 1, unit: 'HOURS')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '15', daysToKeepStr: '14'))
+    }
+
+    parameters {
+        string(
+            name: 'DOCKER_TAG',
+            defaultValue: 'latest',
+            description: 'Docker image tag'
+        )
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['dev', 'staging', 'production'],
+            description: 'Deployment target'
+        )
+    }
+
+    environment {
+        AWS_REGION = 'us-east-1'
+        AWS_ACCOUNT_ID = credentials('aws-account-id')
+        ECR_REGISTRY = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        APP_NAME = 'my-docker-app'
+        DOCKER_REPO = "${ECR_REGISTRY}/${APP_NAME}"
+        ECS_CLUSTER = "${APP_NAME}-${ENVIRONMENT}"
+        ECS_SERVICE = "${APP_NAME}-service"
+        GIT_SHORT_SHA = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.BUILD_TAG = "${DOCKER_TAG}-${BUILD_NUMBER}-${GIT_SHORT_SHA}"
+                }
+                echo "Docker Image Tag: ${BUILD_TAG}"
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    echo "Building Docker image..."
+                    sh '''
+                        docker build \
+                            --build-arg BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ') \
+                            --build-arg VCS_REF=${GIT_SHORT_SHA} \
+                            --build-arg VERSION=${BUILD_TAG} \
+                            -t ${DOCKER_REPO}:${BUILD_TAG} \
+                            -t ${DOCKER_REPO}:latest \
+                            -f Dockerfile .
+                    '''
+                }
+            }
+        }
+
+        stage('Security Scanning') {
+            parallel {
+                stage('Trivy Scan') {
+                    steps {
+                        script {
+                            sh '''
+                                # Install Trivy if not available
+                                if ! command -v trivy &> /dev/null; then
+                                    wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | \
+                                        apt-key add -
+                                    echo "deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | \
+                                        tee -a /etc/apt/sources.list.d/trivy.list
+                                    apt-get update && apt-get install -y trivy
+                                fi
+                                
+                                trivy image --severity HIGH,CRITICAL \
+                                    ${DOCKER_REPO}:${BUILD_TAG} || true
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Container Structure Test') {
+                    steps {
+                        script {
+                            sh '''
+                                # Container structure tests
+                                docker run --rm \
+                                    -v /var/run/docker.sock:/var/run/docker.sock \
+                                    -v $(pwd):/workspace \
+                                    gcr.io/gcloud-release/container-structure-test \
+                                    test --image ${DOCKER_REPO}:${BUILD_TAG} \
+                                    --config /workspace/container-structure-test.yaml || true
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Push to ECR') {
+            steps {
+                script {
+                    echo "Authenticating with ECR..."
+                    sh '''
+                        aws ecr get-login-password --region ${AWS_REGION} | \
+                            docker login --username AWS --password-stdin ${ECR_REGISTRY}
+                    '''
+                    
+                    echo "Pushing image to ECR..."
+                    sh '''
+                        docker push ${DOCKER_REPO}:${BUILD_TAG}
+                        docker push ${DOCKER_REPO}:latest
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to ECS') {
+            steps {
+                script {
+                    echo "Deploying to ECS cluster: ${ECS_CLUSTER}"
+                    sh '''
+                        # Update ECS service to use new image
+                        aws ecs update-service \
+                            --cluster ${ECS_CLUSTER} \
+                            --service ${ECS_SERVICE} \
+                            --force-new-deployment \
+                            --region ${AWS_REGION}
+                        
+                        # Wait for deployment
+                        echo "Waiting for deployment to reach stable state..."
+                        aws ecs wait services-stable \
+                            --cluster ${ECS_CLUSTER} \
+                            --services ${ECS_SERVICE} \
+                            --region ${AWS_REGION}
+                    '''
+                }
+            }
+        }
+
+        stage('Smoke Testing') {
+            steps {
+                script {
+                    echo "Running smoke tests..."
+                    sh '''
+                        # Get load balancer endpoint
+                        LB_ENDPOINT=$(aws elbv2 describe-load-balancers \
+                            --query "LoadBalancers[?contains(LoadBalancerName, '${APP_NAME}')].DNSName" \
+                            --output text \
+                            --region ${AWS_REGION})
+                        
+                        echo "Testing endpoint: $LB_ENDPOINT"
+                        
+                        # Wait for endpoint to be ready
+                        for i in {1..30}; do
+                            if curl -f http://$LB_ENDPOINT/health; then
+                                echo "✅ Health check passed"
+                                break
+                            fi
+                            echo "Attempt $i/30..."
+                            sleep 10
+                        done
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                sh '''
+                    # Clean up local Docker images
+                    docker image prune -f || true
+                    docker rmi ${DOCKER_REPO}:${BUILD_TAG} || true
+                    docker rmi ${DOCKER_REPO}:latest || true
+                '''
+            }
+            cleanWs()
+        }
+
+        success {
+            echo "Deployment successful!"
+            slackSend(
+                channel: '#devops',
+                color: 'good',
+                message: "✅ Docker deployment SUCCESS\n" +
+                    "App: ${APP_NAME}\n" +
+                    "Environment: ${ENVIRONMENT}\n" +
+                    "Image: ${DOCKER_REPO}:${BUILD_TAG}"
+            )
+        }
+
+        failure {
+            echo "Deployment failed!"
+            slackSend(
+                channel: '#devops',
+                color: 'danger',
+                message: "❌ Docker deployment FAILED\n" +
+                    "App: ${APP_NAME}\n" +
+                    "Build: #${BUILD_NUMBER}"
+            )
+        }
+    }
+}
